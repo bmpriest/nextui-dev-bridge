@@ -45,6 +45,33 @@ PyUI as well as games: both read only that controller, and RetroArch would take
 a separate virtual pad for an unmapped player 2. Other Spruce devices continue
 to use DevBridge's virtual controller.
 
+## Onion and RedOnion on the Mini Plus and Mini Flip
+
+On Onion (RedOnion and upstream Onion) DevBridge is also `App/DevBridge`: copy
+the same files there. It is told apart from Spruce by Onion's
+`.tmp_update/onionVersion` folder and reports `platform=onion`. Its screen is
+Onion's own `prompt` list, so it follows the theme, with the status above
+**Enable/Disable DevBridge**, **Discovery beacon** and **Refresh status**.
+State and logs are under `Saves/onion`.
+
+Onion's SSH (Tweaks > Network > SSH, authentication off by default) is
+Dropbear with SFTP through Onion's `sftp-server`; DevBridge adopts it, so log
+in as `root` with an empty password:
+
+```sh
+DEVBRIDGE_PASSWORD= python3 tools/devbridge.py --user root \
+  --connect root@<device-ip> exec STATUS
+```
+
+Buttons go straight to the keyboard on `event0` with Onion's `sendkeys` (the
+kernel has no uinput). `OPEN_GAME` and `OPEN_PAK` hand the program to Onion's
+runtime the way its GameSwitcher does (`.tmp_update/cmd_to_run.sh` and
+`/tmp/quick_switch`, see `bin/onion-next`), and DevBridge's screen closes for
+it. `QUIT_GAME` queues DevBridge to come back, then sends RetroArch `QUIT` on
+its command port. DevBridge keeps Onion's sleep timer off (`/tmp/stay_awake`)
+from opening until you leave it with **B**, including while a game it launched
+runs. `OPEN_GAME_STATE` is not available on Onion yet.
+
 It expands on the `SSH Server` pak, which manages Dropbear but leaves you to
 find the IP yourself, offers no SFTP, and shows no device state.
 
