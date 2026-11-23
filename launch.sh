@@ -11,6 +11,9 @@ cd "$PAK_DIR" || exit 1
 if [ "$PLATFORM" = spruce ]; then
 	exec "$PAK_DIR/bin/spruce-launch" "$@"
 fi
+if [ "$PLATFORM" = onion ]; then
+	exec "$PAK_DIR/bin/onion-launch" "$@"
+fi
 
 if [ "$PLATFORM" = "tg3040" ]; then
 	: "${DEVICE:=brick}"

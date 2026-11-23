@@ -1,0 +1,37 @@
+#!/bin/sh
+# What Onion runs next, through its own handoff: the runtime runs
+# .tmp_update/cmd_to_run.sh, and when the foreground program exits with
+# /tmp/quick_switch present it keeps that file and runs it again instead of
+# going back to MainUI. Onion's GameSwitcher and Search start games this way.
+#
+#   onion-next game LAUNCHER ROM   an emulator's Emu/<TAG>/launch.sh with a rom
+#   onion-next app APP_DIR         an app's launch.sh, as MainUI starts it
+#   onion-next devbridge           DevBridge itself (after a game: QUIT_GAME)
+#
+# The caller then exits (DevBridge's menu) or ends the game (QUIT_GAME).
+SYSDIR=/mnt/SDCARD/.tmp_update
+CMD=$SYSDIR/cmd_to_run.sh
+BIN_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+PAK_DIR=$(CDPATH= cd -- "$BIN_DIR/.." && pwd)
+PRELOAD=/mnt/SDCARD/miyoo/lib/libpadsp.so
+
+case "$1" in
+	game)
+		[ -f "$2" ] && [ -f "$3" ] || { printf 'error=missing launcher or rom\n' >&2; exit 1; }
+		# The line Onion's own runtime writes for a game (runtime.sh).
+		line="LD_PRELOAD=$PRELOAD \"$2\" \"$3\""
+		;;
+	app)
+		[ -f "$2/launch.sh" ] || { printf 'error=no launch.sh in %s\n' "$2" >&2; exit 1; }
+		# MainUI's form for apps: Onion reads the folder from it (560p check).
+		line="cd \"$2\"; LD_PRELOAD=$PRELOAD ./launch.sh"
+		;;
+	devbridge)
+		line="cd \"$PAK_DIR\"; LD_PRELOAD=$PRELOAD ./launch.sh"
+		;;
+	*) printf 'usage: onion-next game LAUNCHER ROM | app DIR | devbridge\n' >&2; exit 2 ;;
+esac
+tmp="$CMD.devbridge.$$"
+printf '%s\n' "$line" > "$tmp" && chmod +x "$tmp" && mv -f "$tmp" "$CMD" || exit 1
+touch /tmp/quick_switch
+printf 'next=%s\n' "$line"

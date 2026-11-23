@@ -29,6 +29,8 @@ import time
 BEACON_GROUP = "239.255.42.99"
 BEACON_PORT = 42099
 DEFAULT_PASSWORD = "tina"
+# Firmwares that install DevBridge as App/DevBridge rather than a Tools pak.
+APP_PLATFORMS = ("spruce", "onion")
 OUTPUT_MARKER = "__DEVBRIDGE_OUTPUT_V1__"
 
 
@@ -247,7 +249,7 @@ class Device:
 
     @property
     def protocol_path(self):
-        if self.platform == "spruce":
+        if self.platform in APP_PLATFORMS:
             return "/mnt/SDCARD/App/DevBridge/bin/protocol"
         return f"/mnt/SDCARD/Tools/{self.platform}/DevBridge.pak/bin/protocol"
 
@@ -540,11 +542,12 @@ class Runner:
         self.wait_for(devices, "game", self.args.launch_timeout * 1000)
 
     def quit_game(self, devices):
-        spruce = [device for device in devices if device.platform == "spruce"]
-        for device in spruce:
+        # spruce and Onion quit RetroArch over its command port (quit-game).
+        apps = [device for device in devices if device.platform in APP_PLATFORMS]
+        for device in apps:
             result = self.protocol(device, "quit-game")
             print(f"{device.alias}: {result.stdout.strip()}")
-        devices = [device for device in devices if device.platform != "spruce"]
+        devices = [device for device in devices if device.platform not in APP_PLATFORMS]
         if not devices:
             return
         # Current MinArch's main menu has Continue, Save, Load, Options, Quit.
