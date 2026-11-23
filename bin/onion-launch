@@ -17,9 +17,44 @@ REQUEST=/tmp/DevBridge-request
 PROMPT=$ONION_SYSDIR/bin/prompt
 mkdir -p "$STATE" "$LOGS_PATH"
 
+tree_pids() {
+	for child in $(pgrep -P "$1" 2>/dev/null); do tree_pids "$child"; done
+	printf '%s\n' "$1"
+}
 terminate_tree() {
 	for child in $(pgrep -P "$1" 2>/dev/null); do terminate_tree "$child"; done
 	kill "$1" 2>/dev/null || true
+}
+any_alive() {
+	for pid in "$@"; do [ -e "/proc/$pid" ] && return 0; done
+	return 1
+}
+wait_gone() {  # wait_gone TENTHS PID...
+	limit=$1; shift
+	waited=0
+	while any_alive "$@" && [ "$waited" -lt "$limit" ]; do
+		sleep 0.1
+		waited=$((waited + 1))
+	done
+	! any_alive "$@"
+}
+# Close the menu and wait until every process of it has gone, before anything
+# else takes the screen. prompt (SDL) catches SIGTERM and keeps running, still
+# holding the console: a game started then waits for its own console forever
+# (RetroArch blocked in VT_WAITACTIVE: black screen, no command port, so
+# QUIT_GAME cannot reach it), and so does the next prompt (seen 2026-11-23).
+# B is how prompt is meant to be left - it exits and gives the console back -
+# so press it first; signals are only the fallback.
+stop_menu() {
+	pids=$(tree_pids "$1")
+	if [ -n "$(pgrep -P "$1" prompt 2>/dev/null)" ] &&
+		"$BIN_DIR/spruce-input" tap b >/dev/null 2>&1; then
+		wait_gone 30 $pids && return 0
+	fi
+	terminate_tree "$1"
+	wait_gone 20 $pids && return 0
+	for pid in $pids; do kill -9 "$pid" 2>/dev/null; done
+	wait_gone 10 $pids
 }
 # Onion's keymon sleeps the device after its timeout unless this is present.
 # DevBridge holds it from opening until the player leaves it with B - not
@@ -27,11 +62,15 @@ terminate_tree() {
 # would otherwise sleep the device off Wi-Fi mid-run.
 HANDED_OFF=0
 cleanup() {
-	[ -z "${UI_PID:-}" ] || terminate_tree "$UI_PID"
+	[ -z "${UI_PID:-}" ] || stop_menu "$UI_PID"
+	UI_PID=
 	rm -f "$UI_MARKER"
 	[ "$HANDED_OFF" = 1 ] || rm -f /tmp/stay_awake
 }
-trap cleanup EXIT INT TERM HUP QUIT
+# A signal ends DevBridge (the EXIT trap then cleans up once): trapped
+# without an exit, the shell ran cleanup and carried on in its loop.
+trap cleanup EXIT
+trap 'exit 143' INT TERM HUP QUIT
 printf '%s\n' "$$" > "$UI_MARKER"
 touch /tmp/stay_awake
 
@@ -95,7 +134,7 @@ while :; do
 		sleep 0.2
 	done
 	if [ -f "$REQUEST" ]; then
-		terminate_tree "$UI_PID"
+		stop_menu "$UI_PID"
 		wait "$UI_PID" 2>/dev/null || true
 		UI_PID=
 		request=$(cat "$REQUEST" 2>/dev/null)

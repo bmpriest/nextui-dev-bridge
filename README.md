@@ -63,11 +63,14 @@ DEVBRIDGE_PASSWORD= python3 tools/devbridge.py --user root \
   --connect root@<device-ip> exec STATUS
 ```
 
-Buttons go straight to the keyboard on `event0` with Onion's `sendkeys` (the
-kernel has no uinput). `OPEN_GAME` and `OPEN_PAK` hand the program to Onion's
-runtime the way its GameSwitcher does (`.tmp_update/cmd_to_run.sh` and
-`/tmp/quick_switch`, see `bin/onion-next`), and DevBridge's screen closes for
-it. `QUIT_GAME` queues DevBridge to come back, then sends RetroArch `QUIT` on
+Buttons go straight to the keyboard on `event0` (the kernel has no uinput),
+each followed by the sync event Onion's own `sendkeys` leaves out; without it
+the kernel holds a press until a real button is pressed. `OPEN_GAME` and
+`OPEN_PAK` hand the program to Onion's runtime the way its GameSwitcher does
+(`.tmp_update/cmd_to_run.sh` and `/tmp/quick_switch`, see `bin/onion-next`).
+DevBridge's screen closes for it first, with a **B** press, and is gone before
+the runtime starts the program: Onion's `prompt` ignores a plain kill and keeps
+the console, and a game started then waits for the console forever. `QUIT_GAME` queues DevBridge to come back, then sends RetroArch `QUIT` on
 its command port. DevBridge keeps Onion's sleep timer off (`/tmp/stay_awake`)
 from opening until you leave it with **B**, including while a game it launched
 runs. `OPEN_GAME_STATE` is not available on Onion yet.

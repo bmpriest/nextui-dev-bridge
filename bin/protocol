@@ -293,6 +293,12 @@ screen_capture() {
 	mode=$(cat /sys/class/graphics/fb0/modes 2>/dev/null | head -1)
 	width=$(printf '%s' "$mode" | sed -n 's/[^0-9]*\([0-9][0-9]*\)x.*/\1/p')
 	height=$(printf '%s' "$mode" | sed -n 's/[^0-9]*[0-9][0-9]*x\([0-9][0-9]*\).*/\1/p')
+	# The Miyoo Mini family lists every mode its panel has there (the Flip:
+	# 752x560 first, then 640x480), not the one in use: fbset knows which.
+	if grep -q SStar /proc/cpuinfo 2>/dev/null; then
+		geometry=$(fbset 2>/dev/null | sed -n 's/^[[:space:]]*geometry[[:space:]]*\([0-9][0-9]*\)[[:space:]][[:space:]]*\([0-9][0-9]*\).*/\1 \2/p' | head -1)
+		[ -z "$geometry" ] || { width=${geometry% *}; height=${geometry#* }; }
+	fi
 	[ -n "$width" ] || width=$(cut -d, -f1 /sys/class/graphics/fb0/virtual_size)
 	[ -n "$height" ] || fail "cannot determine visible framebuffer height"
 	stride=$(cat /sys/class/graphics/fb0/stride 2>/dev/null)
@@ -302,8 +308,12 @@ screen_capture() {
 	path="/tmp/DevBridge-screen-$$.bgra"
 	dd if=/dev/fb0 of="$path" bs="$stride" skip="$yoffset" count="$height" 2>/dev/null ||
 		fail "framebuffer capture failed"
-	printf 'path=%s\nwidth=%s\nheight=%s\nstride=%s\nformat=bgra\n' \
-		"$path" "$width" "$height" "$stride"
+	# The Miyoo Mini family's framebuffer leaves the alpha byte at 0: read as
+	# bgra, every pixel is transparent and the shot comes out blank white.
+	format=bgra
+	grep -q SStar /proc/cpuinfo 2>/dev/null && format=bgr0
+	printf 'path=%s\nwidth=%s\nheight=%s\nstride=%s\nformat=%s\n' \
+		"$path" "$width" "$height" "$stride" "$format"
 	# The Miyoo A30's panel is mounted portrait: its 480x640 framebuffer
 	# holds the landscape picture turned a quarter left. The client turns
 	# it back, so A30 shots read like every other landscape device's.
