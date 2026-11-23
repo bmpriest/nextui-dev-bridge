@@ -32,6 +32,12 @@ DEFAULT_PASSWORD = "tina"
 # Firmwares that install DevBridge as App/DevBridge rather than a Tools pak.
 APP_PLATFORMS = ("spruce", "onion")
 OUTPUT_MARKER = "__DEVBRIDGE_OUTPUT_V1__"
+# Remote commands run in a plain `sh -c`, never a login shell: on the Miyoo
+# Mini family /etc/profile is the boot script (it remounts /dev, starts telnetd
+# and runs /customer/main again), so `sh -l` started a second firmware boot on
+# top of the running one and brought a RedOnion Mini Flip down within a few
+# commands. The PATH a profile would have set is given here instead.
+REMOTE_PATH = "PATH=/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}; export PATH"
 
 
 class ProtocolError(RuntimeError):
@@ -180,7 +186,7 @@ class SSHTransport:
             argv = [
                 "ssh", *self.options(device.port),
                 f"{device.user or self.args.user}@{device.address}",
-                "sh", "-lc", shlex.quote(command),
+                "sh", "-c", shlex.quote(f"{REMOTE_PATH}\n{command}"),
             ]
             environment = self.environment()
             start_new_session = self.uses_password()
