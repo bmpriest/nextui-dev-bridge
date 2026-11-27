@@ -16,6 +16,10 @@ if [ ! -x "$SEND" ] && [ -x /mnt/SDCARD/.tmp_update/bin/sendkeys ]; then
     SENDKEYS=/mnt/SDCARD/.tmp_update/bin/sendkeys
     SEND=$SENDKEYS
 fi
+TTYKEY="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)/arm/devbridge-ttykey"
+CONSOLE=
+[ -n "$SENDKEYS" ] && CONSOLE=/dev/$(cat /sys/class/tty/tty0/active 2>/dev/null)
+[ "$CONSOLE" = /dev/ ] && CONSOLE=
 command=$1
 button=$2
 duration=${3:-80}
@@ -140,6 +144,13 @@ send_event() {
     # code and value, little-endian). Every Mini button is a key on event0.
     if [ -n "$SENDKEYS" ]; then
         [ "$DEVICE" = /dev/input/event0 ] && [ "$type" = 1 ] || return 1
+        # A game holding the console (Onion's RetroArch) reads keys from it,
+        # and the polled gpio-keys driver undoes a press written to event0
+        # within 10-20 ms: push the key into the console instead. A menu that
+        # reads event0 itself leaves the console alone, and gets the write.
+        if [ -x "$TTYKEY" ] && [ -n "$CONSOLE" ]; then
+            "$TTYKEY" "$CONSOLE" "$code" "$([ "$1" = 0 ] && echo up || echo down)" 2>/dev/null && return
+        fi
         printf "$(input_record 1 "$code" "$1")$(input_record 0 0 0)" > "$DEVICE"
         return
     fi
