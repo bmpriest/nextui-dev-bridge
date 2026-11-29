@@ -127,6 +127,42 @@ class ProtocolTests(unittest.TestCase):
             )
             runner.events.close()
 
+    def test_verify_norm_matches_across_borders_resolutions_and_palettes(self):
+        from PIL import Image, ImageDraw
+        with tempfile.TemporaryDirectory() as root:
+            root_path = Path(root)
+            # 640x480 with letterbox + green DMG-like palette
+            a = Image.new("RGB", (640, 480), (0, 0, 0))
+            da = ImageDraw.Draw(a)
+            da.rectangle([80, 40, 560, 440], fill=(155, 188, 15))
+            da.rectangle([140, 100, 340, 260], fill=(48, 98, 48))
+            da.rectangle([380, 220, 500, 380], fill=(15, 56, 15))
+            pa = root_path / "a.png"
+            a.save(pa)
+
+            # 1024x768 with different pillarbox + gray palette
+            b = Image.new("RGB", (1024, 768), (0, 0, 0))
+            db = ImageDraw.Draw(b)
+            db.rectangle([192, 0, 832, 768], fill=(230, 230, 230))
+            db.rectangle([272, 115, 538, 422], fill=(110, 110, 110))
+            db.rectangle([592, 345, 752, 652], fill=(30, 30, 30))
+            pb = root_path / "b.png"
+            b.save(pb)
+
+            # Structurally different screen
+            c = Image.new("RGB", (640, 480), (0, 0, 0))
+            dc = ImageDraw.Draw(c)
+            dc.rectangle([80, 40, 560, 440], fill=(155, 188, 15))
+            dc.rectangle([120, 300, 520, 410], fill=(15, 56, 15))
+            pc = root_path / "c.png"
+            c.save(pc)
+
+            self.assertLess(module.Runner._difference(pa, pb, mode="norm"), 3.0)
+            self.assertGreater(module.Runner._difference(pa, pc, mode="norm"), 30.0)
+            # Legacy raw mode still sees the palette + border difference
+            self.assertGreater(module.Runner._difference(pa, pb, mode="raw"), 25.0)
+            self.assertEqual(module.verify_options(["mode=raw", "threshold=5"])["mode"], "raw")
+
 
 if __name__ == "__main__":
     unittest.main()
