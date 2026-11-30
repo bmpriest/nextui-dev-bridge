@@ -606,7 +606,7 @@ class Runner:
                 "VERIFY needs Pillow (pip install pillow)") from error
         with Image.open(path) as image:
             gray = image.convert("L")
-            if mode == "norm":
+            if mode == "norm" and not region:
                 gray = cls._crop_content(gray)
             if region:
                 x, y, width, height = region
