@@ -143,6 +143,14 @@ dropbear_sftp_target() {
 }
 
 system_sftp_available() {
+	# Onion's Dropbear (Tweaks > Network > SSH) serves SFTP with Onion's own
+	# sftp-server; it has no config file to read that from.
+	if [ "${PLATFORM:-}" = onion ] &&
+		[ -x "$SDCARD_PATH/.tmp_update/bin/sftp-server" ] &&
+		{ pidof dropbear >/dev/null 2>&1 || pidof dropbearmulti >/dev/null 2>&1; } &&
+		! bundled_ssh_running; then
+		return 0
+	fi
 	if [ "${PLATFORM:-}" = spruce ] &&
 		[ -x "$SDCARD_PATH/spruce/bin/SSH/dropbear-wrapper.sh" ] &&
 		{ [ -x "$SDCARD_PATH/spruce/bin64/gesftpserver" ] ||
@@ -181,6 +189,11 @@ find_battery() {
 }
 
 battery_percent() {
+	# Onion's batmon publishes the Mini's charge here (no power_supply node).
+	if [ "${PLATFORM:-}" = onion ] && [ -r /tmp/percBat ]; then
+		value=$(cat /tmp/percBat 2>/dev/null)
+		case "$value" in ''|*[!0-9]*) : ;; *) printf '%s%%\n' "$value"; return 0 ;; esac
+	fi
 	path=$(find_battery) || return 1
 	value=$(read_value "$path/capacity" 2>/dev/null) || return 1
 	case "$value" in ''|*[!0-9]*) return 1 ;; esac

@@ -1,0 +1,162 @@
+#!/bin/sh
+# DevBridge's screen on Onion (RedOnion, upstream Onion): App/DevBridge. The
+# menu is Onion's own `prompt` (the list Onion's installer and game options
+# use), so it follows the theme; the status shows above the choices.
+#
+# OPEN_GAME and OPEN_PAK queue a request (bin/protocol); this loop runs it,
+# which hands the next program to Onion's runtime (bin/onion-next), and exits
+# so the runtime starts it.
+BIN_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+PAK_DIR=$(CDPATH= cd -- "$BIN_DIR/.." && pwd)
+. "$BIN_DIR/paths.sh"
+. "$BIN_DIR/devbridge.sh" || exit 1
+STATE="$USERDATA_PATH/DevBridge"
+LOG="$LOGS_PATH/DevBridge.txt"
+UI_MARKER=/tmp/DevBridge-onion-ui
+REQUEST=/tmp/DevBridge-request
+PROMPT=$ONION_SYSDIR/bin/prompt
+mkdir -p "$STATE" "$LOGS_PATH"
+
+tree_pids() {
+	for child in $(pgrep -P "$1" 2>/dev/null); do tree_pids "$child"; done
+	printf '%s\n' "$1"
+}
+terminate_tree() {
+	for child in $(pgrep -P "$1" 2>/dev/null); do terminate_tree "$child"; done
+	kill "$1" 2>/dev/null || true
+}
+any_alive() {
+	for pid in "$@"; do [ -e "/proc/$pid" ] && return 0; done
+	return 1
+}
+wait_gone() {  # wait_gone TENTHS PID...
+	limit=$1; shift
+	waited=0
+	while any_alive "$@" && [ "$waited" -lt "$limit" ]; do
+		sleep 0.1
+		waited=$((waited + 1))
+	done
+	! any_alive "$@"
+}
+# Close the menu and wait until every process of it has gone, before anything
+# else takes the screen. prompt (SDL) catches SIGTERM and keeps running, still
+# holding the console: a game started then waits for its own console forever
+# (RetroArch blocked in VT_WAITACTIVE: black screen, no command port, so
+# QUIT_GAME cannot reach it), and so does the next prompt (seen 2026-11-23).
+# B is how prompt is meant to be left - it exits and gives the console back -
+# so press it first; signals are only the fallback.
+stop_menu() {
+	pids=$(tree_pids "$1")
+	if [ -n "$(pgrep -P "$1" prompt 2>/dev/null)" ] &&
+		"$BIN_DIR/spruce-input" tap b >/dev/null 2>&1; then
+		wait_gone 30 $pids && return 0
+	fi
+	terminate_tree "$1"
+	wait_gone 20 $pids && return 0
+	for pid in $pids; do kill -9 "$pid" 2>/dev/null; done
+	wait_gone 10 $pids
+}
+# Onion's keymon sleeps the device after its timeout unless this is present.
+# DevBridge holds it from opening until the player leaves it with B - not
+# when it hands the screen to a game it launched: an unattended test game
+# would otherwise sleep the device off Wi-Fi mid-run.
+HANDED_OFF=0
+cleanup() {
+	[ -z "${UI_PID:-}" ] || stop_menu "$UI_PID"
+	UI_PID=
+	rm -f "$UI_MARKER"
+	[ "$HANDED_OFF" = 1 ] || rm -f /tmp/stay_awake
+}
+# A signal ends DevBridge (the EXIT trap then cleans up once): trapped
+# without an exit, the shell ran cleanup and carried on in its loop.
+trap cleanup EXIT
+trap 'exit 143' INT TERM HUP QUIT
+printf '%s\n' "$$" > "$UI_MARKER"
+touch /tmp/stay_awake
+
+beacon_running() {
+	[ -r "$STATE/beacon.pid" ] || return 1
+	pid=$(cat "$STATE/beacon.pid" 2>/dev/null)
+	case "$pid" in ''|*[!0-9]*) return 1 ;; esac
+	[ -e "/proc/$pid" ]
+}
+system_ssh_enabled() { [ -f "$STATE/system-ssh" ] && ssh_port_is_listening; }
+direct_input_ready() { spruce_direct_input && "$BIN_DIR/spruce-input" status >/dev/null 2>&1; }
+enabled() { bundled_ssh_running || system_ssh_enabled; }
+toggle_beacon() {
+	if [ -f "$STATE/beacon-enabled" ]; then
+		rm -f "$STATE/beacon-enabled"
+		pid=$(cat "$STATE/beacon.pid" 2>/dev/null)
+		case "$pid" in ''|*[!0-9]*) : ;; *) kill "$pid" 2>/dev/null || true ;; esac
+		rm -f "$STATE/beacon.pid"
+	else
+		touch "$STATE/beacon-enabled"
+		if enabled; then "$BIN_DIR/beacon.sh" >> "$LOG" 2>&1 & fi
+	fi
+}
+
+# The status, one line each, for prompt's message (\n is a line break there).
+status_text() {
+	if enabled; then bridge=Enabled; else bridge=Disabled; fi
+	case "$(ssh_provider)" in
+		system) ssh="Onion, port $(ssh_service_port)" ;;
+		bundled) ssh="DevBridge, port $(ssh_service_port)" ;;
+		*) ssh=Off ;;
+	esac
+	if sftp_available; then sftp=Ready; else sftp=Unavailable; fi
+	if direct_input_ready; then input=Ready; else input=Off; fi
+	if [ -f "$STATE/beacon-enabled" ]; then
+		if beacon_running; then beacon=Broadcasting; else beacon='On (idle)'; fi
+	else beacon=Off; fi
+	address=$(ip_address 2>/dev/null || true); [ -n "$address" ] || address='No network'
+	battery=$(battery_percent 2>/dev/null || true); [ -n "$battery" ] || battery=Unknown
+	printf 'DevBridge: %s  -  Input: %s\\nSSH: %s  -  SFTP: %s\\nAddress: %s\\nBattery: %s  -  Discovery: %s' \
+		"$bridge" "$input" "$ssh" "$sftp" "$address" "$battery" "$beacon"
+}
+
+while :; do
+	if enabled; then toggle="Disable DevBridge"; else toggle="Enable DevBridge"; fi
+	rc_file=/tmp/DevBridge-onion-ui.rc
+	rm -f "$rc_file"
+	message=$(status_text)
+	{
+		cd "$ONION_SYSDIR" &&
+		# As Onion's own scripts run it: without libpadsp, the click it
+		# plays on A takes the process down (SIGFPE).
+		LD_PRELOAD="$SDCARD_PATH/miyoo/lib/libpadsp.so" \
+		LD_LIBRARY_PATH="$ONION_SYSDIR/lib:$SDCARD_PATH/miyoo/lib:/config/lib:/lib:${LD_LIBRARY_PATH:-}" \
+			"$PROMPT" -t DevBridge -m "$message" \
+			"$toggle" "Discovery beacon" "Refresh status" >> "$LOG" 2>&1
+		printf '%s\n' "$?" > "$rc_file"
+	} &
+	UI_PID=$!
+	while [ ! -f "$rc_file" ] && [ ! -f "$REQUEST" ]; do
+		sleep 0.2
+	done
+	if [ -f "$REQUEST" ]; then
+		stop_menu "$UI_PID"
+		wait "$UI_PID" 2>/dev/null || true
+		UI_PID=
+		request=$(cat "$REQUEST" 2>/dev/null)
+		rm -f "$REQUEST" "$rc_file"
+		# The request names the next program (bin/onion-next); leaving hands
+		# the screen to it.
+		if [ -n "$request" ] && /bin/sh -c "$request" >> "$LOG" 2>&1; then
+			HANDED_OFF=1
+			exit 0
+		fi
+		continue
+	fi
+	wait "$UI_PID" 2>/dev/null || true
+	UI_PID=
+	choice=$(cat "$rc_file" 2>/dev/null)
+	rm -f "$rc_file"
+	case "$choice" in
+		0)
+			if enabled; then "$BIN_DIR/service-off" >> "$LOG" 2>&1
+			else "$BIN_DIR/service-on" >> "$LOG" 2>&1; fi ;;
+		1) toggle_beacon ;;
+		2) : ;;
+		*) break ;;   # B, MENU, or prompt failed
+	esac
+done

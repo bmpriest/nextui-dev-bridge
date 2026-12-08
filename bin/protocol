@@ -46,10 +46,15 @@ foreground() {
 	elif [ "$PLATFORM" = spruce ] &&
 		{ pidof retroarch >/dev/null 2>&1 || spruce_ra_pid >/dev/null; }; then
 		printf 'game\n'
+	elif [ "$PLATFORM" = onion ] && pidof retroarch >/dev/null 2>&1; then printf 'game\n'
 	elif pidof drastic >/dev/null 2>&1; then printf 'game\n'
 	elif pidof dsperate >/dev/null 2>&1; then printf 'game\n'
 	elif [ "$PLATFORM" = spruce ] && [ -r /tmp/DevBridge-spruce-ui ] &&
 		pid=$(cat /tmp/DevBridge-spruce-ui 2>/dev/null) &&
+		case "$pid" in ''|*[!0-9]*) false ;; *) [ -e "/proc/$pid" ] ;; esac; then
+		printf 'devbridge\n'
+	elif [ "$PLATFORM" = onion ] && [ -r /tmp/DevBridge-onion-ui ] &&
+		pid=$(cat /tmp/DevBridge-onion-ui 2>/dev/null) &&
 		case "$pid" in ''|*[!0-9]*) false ;; *) [ -e "/proc/$pid" ] ;; esac; then
 		printf 'devbridge\n'
 	# The screen saver stands in for the menu while it runs (launch.sh).
@@ -58,15 +63,16 @@ foreground() {
 	elif pidof netplay.elf >/dev/null 2>&1; then printf 'netplay\n'
 	elif pidof nextui.elf >/dev/null 2>&1; then printf 'nextui\n'
 	elif [ "$PLATFORM" = spruce ] && pidof MainUI >/dev/null 2>&1; then printf 'spruce\n'
+	elif [ "$PLATFORM" = onion ] && pidof MainUI >/dev/null 2>&1; then printf 'onion\n'
 	else printf 'unknown\n'; fi
 }
 
 list_paks() {
 	kind=$1
-	if [ "$PLATFORM" = spruce ]; then
+	if app_layout; then
 		case "$kind" in
-			tools) root=$SPRUCE_APP_ROOT ;;
-			emus) root=$SPRUCE_EMU_ROOT ;;
+			tools) root=$APP_ROOT ;;
+			emus) root=$EMU_ROOT ;;
 			*) fail "unknown pak kind" ;;
 		esac
 		for pak in "$root"/*; do
@@ -94,13 +100,19 @@ list_roms() {
 	for system_dir in "$SDCARD_PATH"/Roms/*; do
 		[ -d "$system_dir" ] || continue
 		tag=$(basename "$system_dir" | sed -n 's/.*(\([^()]\{1,16\}\))$/\1/p')
-		[ "$PLATFORM" != spruce ] || tag=$(basename "$system_dir")
+		! app_layout || tag=$(basename "$system_dir")
 		[ -n "$tag" ] || continue
 		[ -z "$wanted" ] || [ "$tag" = "$wanted" ] || continue
 		find "$system_dir" -type f 2>/dev/null | while IFS= read -r rom; do
 			relative=${rom#"$SDCARD_PATH/Roms/"}
 			if [ "$PLATFORM" = spruce ]; then
 				case "$relative" in */Imgs/*|*/.gitkeep|*/.DS_Store) continue ;; esac
+			elif [ "$PLATFORM" = onion ]; then
+				# Onion's own files beside the roms: box art, game lists and
+				# per-game settings, caches.
+				case "$relative" in
+					*/Imgs/*|*/.*|*.db|*.xml|*.json|*_cache*.db) continue ;;
+				esac
 			fi
 			printf '%s\t%s\n' "$tag" "$relative"
 		done
@@ -120,6 +132,26 @@ resolve_game() {
 		*) GAME_ROM="$SDCARD_PATH/Roms/$GAME_ROM" ;;
 	esac
 	[ -f "$GAME_ROM" ] || fail "ROM not found: $GAME_ROM"
+	if [ "$PLATFORM" = onion ]; then
+		# Roms/<TAG> is served by the Emu folder whose config.json names it
+		# (PS's is Emu/PSX); most share the tag.
+		emu_dir="$EMU_ROOT/$GAME_TAG"
+		if [ ! -f "$emu_dir/launch.sh" ]; then
+			emu_dir=
+			for config in "$EMU_ROOT"/*/config.json; do
+				grep -q "Roms/$GAME_TAG\"" "$config" 2>/dev/null || continue
+				emu_dir=$(dirname "$config")
+				break
+			done
+		fi
+		[ -n "$emu_dir" ] && [ -f "$emu_dir/launch.sh" ] || fail "emulator not found: $GAME_TAG"
+		GAME_LAUNCHER="$emu_dir/launch.sh"
+		GAME_CORE=
+		GAME_STATES_DIR=
+		GAME_NAME=$(basename "$GAME_ROM")
+		GAME_STEM=${GAME_NAME%.*}
+		return
+	fi
 	if [ "$PLATFORM" = spruce ]; then
 		[ -f "$SPRUCE_EMU_ROOT/$GAME_TAG/config.json" ] || fail "emulator not found: $GAME_TAG"
 		# Keep /Emu/TAG/ in argv[0]: Spruce's shared launcher derives
@@ -150,8 +182,10 @@ resolve_game() {
 
 list_savestates() {
 	resolve_game "$1" "$2"
-	if [ "$PLATFORM" = spruce ]; then
+	if app_layout; then
 		states_root="$SDCARD_PATH/Saves/states"
+		# Onion keeps RetroArch's states per profile.
+		[ "$PLATFORM" != onion ] || states_root="$SDCARD_PATH/Saves/CurrentProfile/states"
 		[ -d "$states_root" ] || return 0
 		for state in "$states_root"/*/"$GAME_STEM".state \
 			"$states_root"/*/"$GAME_STEM".state[0-9] \
@@ -205,12 +239,17 @@ open_game() {
 	state_slot=${3:-}
 	resolve_game "$tag" "$rom"
 	if [ -n "$state_slot" ]; then
+		[ "$PLATFORM" != onion ] || fail "open-game-state is not available on Onion yet"
 		if [ "$state_slot" = auto ] && [ "$PLATFORM" != spruce ]; then state_slot=9; fi
 		case "$state_slot" in [0-9]|auto) ;; *) fail "invalid save-state slot: $state_slot" ;; esac
 		state_path=$(list_savestates "$tag" "$rom" | awk -F '\t' -v wanted="$state_slot" '$1 == wanted {print $2; exit}')
 		[ -n "$state_path" ] || fail "save state slot $state_slot not found for $rom"
 	fi
 	[ "$(foreground)" = devbridge ] || fail "open DevBridge on the device before launching"
+	if [ "$PLATFORM" = onion ]; then
+		queue_request "$(shell_quote "$BIN_DIR/onion-next") game $(shell_quote "$GAME_LAUNCHER") $(shell_quote "$GAME_ROM")"
+		return
+	fi
 	if [ "$PLATFORM" = spruce ]; then
 		command="$(shell_quote "$BIN_DIR/spruce-game-launch")"
 		case "$state_slot" in ''|auto) : ;; *) command="$command --state $(shell_quote "$state_slot")" ;; esac
@@ -226,10 +265,10 @@ open_game() {
 
 open_pak() {
 	requested=$1
-	if [ "$PLATFORM" = spruce ]; then
+	if app_layout; then
 		case "$requested" in
 			/*) pak=$requested ;;
-			*) pak="$SPRUCE_APP_ROOT/$requested" ;;
+			*) pak="$APP_ROOT/$requested" ;;
 		esac
 	else
 		case "$requested" in
@@ -240,7 +279,9 @@ open_pak() {
 	fi
 	[ -d "$pak" ] && [ -f "$pak/launch.sh" ] || fail "pak not found: $requested"
 	[ "$(foreground)" = devbridge ] || fail "open DevBridge on the device before launching"
-	if [ "$PLATFORM" = spruce ]; then
+	if [ "$PLATFORM" = onion ]; then
+		command="$(shell_quote "$BIN_DIR/onion-next") app $(shell_quote "$pak")"
+	elif [ "$PLATFORM" = spruce ]; then
 		command="$(shell_quote "$BIN_DIR/spruce-game-launch") $(shell_quote "$pak/launch.sh")"
 	else
 		command="$(shell_quote "$BIN_DIR/game-launch") $(shell_quote "$pak/launch.sh")"
@@ -252,6 +293,12 @@ screen_capture() {
 	mode=$(cat /sys/class/graphics/fb0/modes 2>/dev/null | head -1)
 	width=$(printf '%s' "$mode" | sed -n 's/[^0-9]*\([0-9][0-9]*\)x.*/\1/p')
 	height=$(printf '%s' "$mode" | sed -n 's/[^0-9]*[0-9][0-9]*x\([0-9][0-9]*\).*/\1/p')
+	# The Miyoo Mini family lists every mode its panel has there (the Flip:
+	# 752x560 first, then 640x480), not the one in use: fbset knows which.
+	if grep -q SStar /proc/cpuinfo 2>/dev/null; then
+		geometry=$(fbset 2>/dev/null | sed -n 's/^[[:space:]]*geometry[[:space:]]*\([0-9][0-9]*\)[[:space:]][[:space:]]*\([0-9][0-9]*\).*/\1 \2/p' | head -1)
+		[ -z "$geometry" ] || { width=${geometry% *}; height=${geometry#* }; }
+	fi
 	[ -n "$width" ] || width=$(cut -d, -f1 /sys/class/graphics/fb0/virtual_size)
 	[ -n "$height" ] || fail "cannot determine visible framebuffer height"
 	stride=$(cat /sys/class/graphics/fb0/stride 2>/dev/null)
@@ -261,8 +308,12 @@ screen_capture() {
 	path="/tmp/DevBridge-screen-$$.bgra"
 	dd if=/dev/fb0 of="$path" bs="$stride" skip="$yoffset" count="$height" 2>/dev/null ||
 		fail "framebuffer capture failed"
-	printf 'path=%s\nwidth=%s\nheight=%s\nstride=%s\nformat=bgra\n' \
-		"$path" "$width" "$height" "$stride"
+	# The Miyoo Mini family's framebuffer leaves the alpha byte at 0: read as
+	# bgra, every pixel is transparent and the shot comes out blank white.
+	format=bgra
+	grep -q SStar /proc/cpuinfo 2>/dev/null && format=bgr0
+	printf 'path=%s\nwidth=%s\nheight=%s\nstride=%s\nformat=%s\n' \
+		"$path" "$width" "$height" "$stride" "$format"
 	# The Miyoo A30's panel is mounted portrait: its 480x640 framebuffer
 	# holds the landscape picture turned a quarter left. The client turns
 	# it back, so A30 shots read like every other landscape device's.
@@ -289,6 +340,10 @@ perf_sample() {
 	if [ -z "$pid" ] && [ "$PLATFORM" = spruce ]; then
 		pid=$(pgrep -f '^/mnt/SDCARD/RetroArch/ra' 2>/dev/null | head -1)
 	fi
+	if [ -z "$pid" ] && [ "$PLATFORM" = onion ]; then
+		# The newest "retroarch": a wrapper (Netplay's) runs the real one.
+		pid=$(pidof retroarch 2>/dev/null | awk '{print $1}')
+	fi
 	[ -n "$pid" ] || pid=$(pidof drastic 2>/dev/null | awk '{print $1}')
 	[ -n "$pid" ] || pid=$(pidof dsperate 2>/dev/null | awk '{print $1}')
 	printf 'game_pid=%s\n' "$pid"
@@ -299,7 +354,32 @@ perf_sample() {
 	fi
 }
 
+# Onion stops RetroArch the way its own keymon does: QUIT on RetroArch's
+# network command port, with Onion's sendUDP. DevBridge is handed to Onion's
+# runtime first (bin/onion-next), so the device comes back to it.
+onion_quit_game() {
+	pid=$(pidof retroarch 2>/dev/null) || fail "RetroArch is not running"
+	"$BIN_DIR/onion-next" devbridge >/dev/null || fail "cannot hand DevBridge to Onion"
+	# DevBridge's own udpsend needs only libc; Onion's sendUDP, the fallback,
+	# needs Onion's libraries, which an SSH session does not have on its path.
+	udp="$BIN_DIR/arm/udpsend"   # Onion runs only on 32-bit ARM
+	if [ -x "$udp" ]; then
+		printf 'QUIT' | "$udp" 127.0.0.1 55355 >/dev/null 2>&1
+	else
+		LD_LIBRARY_PATH="$ONION_SYSDIR/lib:${LD_LIBRARY_PATH:-}" \
+			"$ONION_SYSDIR/bin/sendUDP" QUIT >/dev/null 2>&1
+	fi
+	waited=0
+	while pidof retroarch >/dev/null 2>&1 && [ "$waited" -lt 50 ]; do
+		sleep 0.2
+		waited=$((waited + 1))
+	done
+	pidof retroarch >/dev/null 2>&1 && fail "RetroArch did not quit"
+	printf 'ok=quit\n'
+}
+
 quit_game() {
+	if [ "$PLATFORM" = onion ]; then onion_quit_game; return; fi
 	[ "$PLATFORM" = spruce ] || fail "quit-game is only available on Spruce"
 	pid=$(spruce_ra_pid) || fail "RetroArch is not running"
 	# RetroArch may close its command socket before replying to QUIT. The
@@ -343,7 +423,10 @@ case "$command" in
 	screen) screen_capture ;;
 	perf) perf_sample ;;
 	keep-screen-on)
-		if [ "$PLATFORM" = spruce ]; then
+		if [ "$PLATFORM" = onion ]; then
+			touch /tmp/stay_awake   # Onion's keymon skips its sleep timer
+			printf 'ok=screen-awake\n'
+		elif [ "$PLATFORM" = spruce ]; then
 			killall -q idlemon 2>/dev/null || true
 			killall -q idle_watchdog.sh 2>/dev/null || true
 			printf 'ok=screen-awake\n'

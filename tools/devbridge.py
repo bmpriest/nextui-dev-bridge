@@ -13,6 +13,7 @@ import csv
 import datetime as dt
 import gzip
 import json
+import math
 import os
 from pathlib import Path
 import random
@@ -29,7 +30,15 @@ import time
 BEACON_GROUP = "239.255.42.99"
 BEACON_PORT = 42099
 DEFAULT_PASSWORD = "tina"
+# Firmwares that install DevBridge as App/DevBridge rather than a Tools pak.
+APP_PLATFORMS = ("spruce", "onion")
 OUTPUT_MARKER = "__DEVBRIDGE_OUTPUT_V1__"
+# Remote commands run in a plain `sh -c`, never a login shell: on the Miyoo
+# Mini family /etc/profile is the boot script (it remounts /dev, starts telnetd
+# and runs /customer/main again), so `sh -l` started a second firmware boot on
+# top of the running one and brought a RedOnion Mini Flip down within a few
+# commands. The PATH a profile would have set is given here instead.
+REMOTE_PATH = "PATH=/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}; export PATH"
 
 
 class ProtocolError(RuntimeError):
@@ -52,6 +61,11 @@ def verify_options(extras):
         key = key.strip().lower()
         if key == "threshold":
             options["threshold"] = float(value)
+        elif key == "mode":
+            mode = value.strip().lower()
+            if mode not in ("norm", "raw"):
+                raise ProtocolError("VERIFY: mode must be 'norm' or 'raw'")
+            options["mode"] = mode
         elif key == "region":
             # Integers are pixels. Values written with a decimal point are
             # fractions of the screen, so one check can crop the same part of
@@ -113,11 +127,17 @@ class SSHTransport:
         password = os.environ.get(args.password_env, DEFAULT_PASSWORD)
         # ssh passes its prompt ("USER@HOST's password: "): a device logged in
         # as another user (--connect USER@ADDRESS) takes $PASSWORD_ENV_USER
-        # when that is set, so one run can mix firmwares' accounts.
+        # when that is set, so one run can mix firmwares' accounts. Two
+        # devices with the same user and different passwords (Onion's empty
+        # root and spruce's) take $PASSWORD_ENV_USER_ADDRESS, the address
+        # with every character outside [A-Za-z0-9] as "_".
         self.askpass.write_text(
             "#!/bin/sh\n"
             "u=${1%%@*}\n"
             "case $u in *[!A-Za-z0-9_]*|'') u= ;; esac\n"
+            "h=${1#*@}; h=${h%%\"'\"*}; h=$(printf %s \"$h\" | tr -c 'A-Za-z0-9' '_')\n"
+            f"[ -n \"$u\" ] && [ -n \"$h\" ] && eval \"p=\\${{{args.password_env}_${{u}}_$h:-}}\" && [ -n \"$p\" ] && "
+            "{ printf '%s\\n' \"$p\"; exit 0; }\n"
             f"[ -n \"$u\" ] && eval \"p=\\${{{args.password_env}_$u:-}}\" && [ -n \"$p\" ] && "
             "{ printf '%s\\n' \"$p\"; exit 0; }\n"
             "printf '%s\\n' " + shlex.quote(password) + "\n")
@@ -178,7 +198,7 @@ class SSHTransport:
             argv = [
                 "ssh", *self.options(device.port),
                 f"{device.user or self.args.user}@{device.address}",
-                "sh", "-lc", shlex.quote(command),
+                "sh", "-c", shlex.quote(f"{REMOTE_PATH}\n{command}"),
             ]
             environment = self.environment()
             start_new_session = self.uses_password()
@@ -247,7 +267,7 @@ class Device:
 
     @property
     def protocol_path(self):
-        if self.platform == "spruce":
+        if self.platform in APP_PLATFORMS:
             return "/mnt/SDCARD/App/DevBridge/bin/protocol"
         return f"/mnt/SDCARD/Tools/{self.platform}/DevBridge.pak/bin/protocol"
 
@@ -540,11 +560,12 @@ class Runner:
         self.wait_for(devices, "game", self.args.launch_timeout * 1000)
 
     def quit_game(self, devices):
-        spruce = [device for device in devices if device.platform == "spruce"]
-        for device in spruce:
+        # spruce and Onion quit RetroArch over its command port (quit-game).
+        apps = [device for device in devices if device.platform in APP_PLATFORMS]
+        for device in apps:
             result = self.protocol(device, "quit-game")
             print(f"{device.alias}: {result.stdout.strip()}")
-        devices = [device for device in devices if device.platform != "spruce"]
+        devices = [device for device in devices if device.platform not in APP_PLATFORMS]
         if not devices:
             return
         # Current MinArch's main menu has Continue, Save, Load, Options, Quit.
@@ -566,36 +587,63 @@ class Runner:
     # into the wrong menu for another minute and be diagnosed afterwards from
     # the wreckage.
 
-    #: Mean absolute difference, per pixel, of a 64x48 greyscale reduction.
-    #: Identical screens score 0; the same screen with different text scores a
-    #: few units; a different screen scores tens.
+    #: Default matcher ("norm"): crops black letterbox/pillarbox borders,
+    #: converts to luminance, downsamples to 64x48, and scores via Normalized
+    #: Cross-Correlation scaled to 0-100 ((1 - ncc) * 100). Identical screens
+    #: score 0 across different resolutions, aspect bars, and color palettes;
+    #: different screens score 30+. Pass mode=raw for legacy uncropped MAE.
     POLL_INTERVAL = 0.5
     VERIFY_THRESHOLD = 10.0
 
     @staticmethod
-    def _signature(path: Path, region=None):
+    def _crop_content(gray):
+        """Strip near-black letterbox/pillarbox borders so the same game frame
+        maps to the same viewport across devices and CFW scaling settings."""
+        mask = gray.point(lambda p: 255 if p > 12 else 0)
+        bbox = mask.getbbox()
+        return gray.crop(bbox) if bbox else gray
+
+    @classmethod
+    def _signature(cls, path: Path, region=None, mode: str = "norm"):
         try:
             from PIL import Image
         except ImportError as error:
             raise ProtocolError(
                 "VERIFY needs Pillow (pip install pillow)") from error
         with Image.open(path) as image:
+            gray = image.convert("L")
+            if mode == "norm" and not region:
+                gray = cls._crop_content(gray)
             if region:
                 x, y, width, height = region
                 if isinstance(x, float):
-                    x, width = round(x * image.width), round(width * image.width)
-                    y, height = round(y * image.height), round(height * image.height)
-                image = image.crop((x, y, x + width, y + height))
-            return image.convert("L").resize((64, 48)).tobytes()
+                    x, width = round(x * gray.width), round(width * gray.width)
+                    y, height = round(y * gray.height), round(height * gray.height)
+                gray = gray.crop((x, y, x + width, y + height))
+            resample = Image.LANCZOS if mode == "norm" else Image.BILINEAR
+            return gray.resize((64, 48), resample).tobytes()
 
     @classmethod
-    def _difference(cls, first: Path, second: Path, region=None) -> float:
-        a = cls._signature(first, region)
-        b = cls._signature(second, region)
+    def _difference(cls, first: Path, second: Path, region=None,
+                    mode: str = "norm", expected_sig: bytes | None = None) -> float:
+        a = cls._signature(first, region, mode)
+        b = expected_sig if expected_sig is not None else cls._signature(second, region, mode)
         if len(a) != len(b):
             raise ProtocolError(
                 f"cannot compare {first.name} with {second.name}: different sizes")
-        return sum(abs(x - y) for x, y in zip(a, b)) / len(a)
+        if mode == "raw":
+            return sum(abs(x - y) for x, y in zip(a, b)) / len(a)
+        n = len(a)
+        ma = sum(a) / n
+        mb = sum(b) / n
+        da = math.sqrt(sum((x - ma) ** 2 for x in a))
+        db = math.sqrt(sum((y - mb) ** 2 for y in b))
+        if da < 1e-6 and db < 1e-6:
+            return abs(ma - mb) * (100.0 / 255.0)
+        if da < 1e-6 or db < 1e-6:
+            return 100.0
+        ncc = sum((x - ma) * (y - mb) for x, y in zip(a, b)) / (da * db)
+        return max(0.0, (1.0 - ncc) * 100.0)
 
     def _download_screen(self, device, remote_path: str, local_raw: Path):
         """Fetch a raw framebuffer dump, compressed on the device when it can be.
@@ -630,27 +678,51 @@ class Runner:
         raw = self.session_dir / f"verify-{self.command_number:04d}-{device.alias}.bgra"
         self._download_screen(device, remote_path, raw)
         self.transport.run(device, f"rm -f -- {shlex.quote(remote_path)}")
-        ffmpeg = shutil.which("ffmpeg")
-        if not ffmpeg:
-            raise ProtocolError("VERIFY needs ffmpeg to decode the screen")
         png = raw.with_suffix(".png")
-        subprocess.run([
-            ffmpeg, "-loglevel", "error", "-y", "-f", "rawvideo",
-            "-pixel_format", info.get("format", "bgra"), "-video_size",
-            f"{info['width']}x{info['height']}", "-i", str(raw),
-            *rotation_filter(info),
-            "-frames:v", "1", "-update", "1", str(png),
-        ], check=True)
+        fmt = info.get("format", "bgra")
+        width, height = int(info["width"]), int(info["height"])
+        decoded = False
+        if fmt in ("bgra", "rgba", "rgb24"):
+            try:
+                from PIL import Image
+                raw_bytes = raw.read_bytes()
+                if fmt == "bgra":
+                    im = Image.frombytes("RGBA", (width, height), raw_bytes, "raw", "BGRA")
+                elif fmt == "rgba":
+                    im = Image.frombytes("RGBA", (width, height), raw_bytes, "raw", "RGBA")
+                else:
+                    im = Image.frombytes("RGB", (width, height), raw_bytes, "raw", "RGB")
+                rot = info.get("rotate")
+                if rot == "90":
+                    im = im.transpose(Image.ROTATE_270)
+                elif rot == "180":
+                    im = im.transpose(Image.ROTATE_180)
+                im.convert("RGB").save(png)
+                decoded = True
+            except Exception:
+                decoded = False
+        if not decoded:
+            ffmpeg = shutil.which("ffmpeg")
+            if not ffmpeg:
+                raise ProtocolError("VERIFY needs ffmpeg to decode the screen")
+            subprocess.run([
+                ffmpeg, "-loglevel", "error", "-y", "-f", "rawvideo",
+                "-pixel_format", fmt, "-video_size",
+                f"{width}x{height}", "-i", str(raw),
+                *rotation_filter(info),
+                "-frames:v", "1", "-update", "1", str(png),
+            ], check=True)
         raw.unlink()
         return png
 
     def verify(self, devices, reference: str, timeout_ms: int | None = None,
-               threshold: float | None = None, region=None):
+               threshold: float | None = None, region=None, mode: str = "norm"):
         self.ensure_session()
         expected = Path(reference).expanduser()
         if not expected.is_file():
             raise ProtocolError(f"VERIFY reference not found: {expected}")
         limit = self.VERIFY_THRESHOLD if threshold is None else threshold
+        expected_sig = self._signature(expected, region, mode)
 
         # VERIFY checks once. VERIFY_WAIT keeps capturing until the screen
         # matches or the timeout runs out, at most every POLL_INTERVAL. It
@@ -668,7 +740,7 @@ class Runner:
             for alias in list(pending):
                 device = pending[alias]
                 shot = self._capture_frame(device)
-                score = self._difference(shot, expected, region)
+                score = self._difference(shot, expected, region, mode, expected_sig)
                 if alias not in best or score < best[alias]:
                     best[alias] = score
                     # Keep the closest miss. A failed VERIFY that leaves nothing
@@ -867,7 +939,8 @@ class Runner:
             options = verify_options(arguments[need:])
             self.verify(self.selected(prefix), arguments[0],
                         int(arguments[1]) if waiting else None,
-                        options.get("threshold"), options.get("region"))
+                        options.get("threshold"), options.get("region"),
+                        options.get("mode", "norm"))
         elif command == "IF_SCREEN":
             # One observed screen condition; no implicit retry or unknown-error branch.
             if "::" not in arguments:
@@ -883,7 +956,9 @@ class Runner:
             for device in self.selected(prefix):
                 matched = False
                 try:
-                    self.verify([device], str(reference), None, options.get("threshold"), options.get("region"))
+                    self.verify([device], str(reference), None,
+                                options.get("threshold"), options.get("region"),
+                                options.get("mode", "norm"))
                     matched = True
                 except ProtocolError as error:
                     if not str(error).startswith("screen does not match"):
@@ -922,7 +997,8 @@ class Runner:
             while True:
                 try:
                     self.verify(devices, head[0], every,
-                                options.get("threshold"), options.get("region"))
+                                options.get("threshold"), options.get("region"),
+                                options.get("mode", "norm"))
                     break
                 except ProtocolError:
                     if time.monotonic() >= deadline:

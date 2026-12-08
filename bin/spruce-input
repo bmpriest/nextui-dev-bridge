@@ -2,9 +2,24 @@
 # Spruce controller commands, written into the built-in pad's own evdev node
 # with Spruce's sendevent utility. PyUI and RetroArch both read the built-in
 # pad (RetroArch as SDL joypad 0), so a separate uinput pad never reaches them.
+#
+# Onion (the Miyoo Mini family) has no sendevent. Its own sendkeys writes key
+# events to event0 but no SYN_REPORT after them, and the kernel holds input
+# until a sync: injected presses sat queued until a real button flushed them
+# (2026-11-23). So on Onion the events are written here, raw (see send_event);
+# sendkeys only marks that this is Onion.
 SEND=/mnt/SDCARD/spruce/bin64/sendevent
 # The A30 ships bin64 too, but its kernel is 32-bit: use spruce's arm build.
 uname -m | grep -q 64 || SEND=/mnt/SDCARD/spruce/bin/sendevent
+SENDKEYS=
+if [ ! -x "$SEND" ] && [ -x /mnt/SDCARD/.tmp_update/bin/sendkeys ]; then
+    SENDKEYS=/mnt/SDCARD/.tmp_update/bin/sendkeys
+    SEND=$SENDKEYS
+fi
+TTYKEY="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)/arm/devbridge-ttykey"
+CONSOLE=
+[ -n "$SENDKEYS" ] && CONSOLE=/dev/$(cat /sys/class/tty/tty0/active 2>/dev/null)
+[ "$CONSOLE" = /dev/ ] && CONSOLE=
 command=$1
 button=$2
 duration=${3:-80}
@@ -111,7 +126,34 @@ miyoo_event_for() {
     fi
     return 0
 }
+# One struct input_event as printf octal escapes: input_record TYPE CODE VALUE.
+le_bytes() {  # le_bytes COUNT NUMBER
+    _n=$2 _i=0
+    while [ "$_i" -lt "$1" ]; do
+        printf '\\%03o' "$((_n & 255))"
+        _n=$((_n >> 8)); _i=$((_i + 1))
+    done
+}
+input_record() {
+    printf '\\000\\000\\000\\000\\000\\000\\000\\000'
+    le_bytes 2 "$1"; le_bytes 2 "$2"; le_bytes 4 "$3"
+}
 send_event() {
+    # Onion: the key and a SYN_REPORT as two struct input_event records,
+    # written in one go (32-bit ARM: 8 bytes of time, left zero, then type,
+    # code and value, little-endian). Every Mini button is a key on event0.
+    if [ -n "$SENDKEYS" ]; then
+        [ "$DEVICE" = /dev/input/event0 ] && [ "$type" = 1 ] || return 1
+        # A game holding the console (Onion's RetroArch) reads keys from it,
+        # and the polled gpio-keys driver undoes a press written to event0
+        # within 10-20 ms: push the key into the console instead. A menu that
+        # reads event0 itself leaves the console alone, and gets the write.
+        if [ -x "$TTYKEY" ] && [ -n "$CONSOLE" ]; then
+            "$TTYKEY" "$CONSOLE" "$code" "$([ "$1" = 0 ] && echo up || echo down)" 2>/dev/null && return
+        fi
+        printf "$(input_record 1 "$code" "$1")$(input_record 0 0 0)" > "$DEVICE"
+        return
+    fi
     printf '%s %s %s\n0 0 0\n' "$type" "$code" "$1" | "$SEND" "$DEVICE"
 }
 case "$command" in
