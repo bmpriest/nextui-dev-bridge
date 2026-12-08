@@ -127,11 +127,17 @@ class SSHTransport:
         password = os.environ.get(args.password_env, DEFAULT_PASSWORD)
         # ssh passes its prompt ("USER@HOST's password: "): a device logged in
         # as another user (--connect USER@ADDRESS) takes $PASSWORD_ENV_USER
-        # when that is set, so one run can mix firmwares' accounts.
+        # when that is set, so one run can mix firmwares' accounts. Two
+        # devices with the same user and different passwords (Onion's empty
+        # root and spruce's) take $PASSWORD_ENV_USER_ADDRESS, the address
+        # with every character outside [A-Za-z0-9] as "_".
         self.askpass.write_text(
             "#!/bin/sh\n"
             "u=${1%%@*}\n"
             "case $u in *[!A-Za-z0-9_]*|'') u= ;; esac\n"
+            "h=${1#*@}; h=${h%%\"'\"*}; h=$(printf %s \"$h\" | tr -c 'A-Za-z0-9' '_')\n"
+            f"[ -n \"$u\" ] && [ -n \"$h\" ] && eval \"p=\\${{{args.password_env}_${{u}}_$h:-}}\" && [ -n \"$p\" ] && "
+            "{ printf '%s\\n' \"$p\"; exit 0; }\n"
             f"[ -n \"$u\" ] && eval \"p=\\${{{args.password_env}_$u:-}}\" && [ -n \"$p\" ] && "
             "{ printf '%s\\n' \"$p\"; exit 0; }\n"
             "printf '%s\\n' " + shlex.quote(password) + "\n")
